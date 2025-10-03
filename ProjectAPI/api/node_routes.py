@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 import logging
 import secrets
@@ -291,14 +291,12 @@ async def get_my_nodes(
 @node_router.delete("/delete", summary="ลบ Node")
 async def delete_node(
     body: NodeDeleteBody,
-    current_user: Users = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """ลบ node ผ่าน request body"""
     try:
         node = db.query(Nodes).filter(
-            Nodes.node_id == body.node_id,
-            Nodes.user_id == current_user.user_id
+            Nodes.node_id == body.node_id
         ).first()
 
         if not node:
@@ -306,12 +304,12 @@ async def delete_node(
                 status_code=404,
                 detail={
                     "status": 0,
-                    "message": "ไม่พบ Node หรือคุณไม่มีสิทธิ์ลบ",
+                    "message": "ไม่พบ Node",
                     "data": {}
                 }
             )
 
-        logger.info(f"Deleting node {body.node_id} by user {current_user.user_id}, reason: {body.reason}")
+        logger.info(f"Deleting node {body.node_id}, reason: {body.reason}")
 
         db.delete(node)
         db.commit()
@@ -335,14 +333,12 @@ async def delete_node(
 @node_router.put("/update", summary="อัพเดต Node")
 async def update_node(
     body: UpdateNodeRequest,
-    current_user: Users = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """อัพเดต node ผ่าน request body"""
     try:
         node = db.query(Nodes).filter(
-            Nodes.node_id == body.node_id,
-            Nodes.user_id == current_user.user_id
+            Nodes.node_id == body.node_id
         ).first()
 
         if not node:
@@ -350,7 +346,7 @@ async def update_node(
                 status_code=404,
                 detail={
                     "status": 0,
-                    "message": "ไม่พบ Node หรือคุณไม่มีสิทธิ์แก้ไข",
+                    "message": "ไม่พบ Node",
                     "data": {}
                 }
             )
@@ -358,7 +354,6 @@ async def update_node(
         if body.node_name and body.node_name != node.node_name:
             existing = db.query(Nodes).filter(
                 Nodes.node_name == body.node_name.strip(),
-                Nodes.user_id == current_user.user_id,
                 Nodes.node_id != body.node_id
             ).first()
             
@@ -382,7 +377,7 @@ async def update_node(
         db.commit()
         db.refresh(node)
 
-        logger.info(f"Node {body.node_id} updated successfully by user {current_user.user_id}")
+        logger.info(f"Node {body.node_id} updated successfully")
 
         return {
             "status": 1,
@@ -430,7 +425,117 @@ async def check_node_status(
                 try:
                     query = f'''
                     from(bucket: "{config.bucket}")
-                        |> range(start: -1h)
+                        |> range(start: -24h)
+                        |> filter(fn: (r) => r["_measurement"] == "air_quality")
+                        |> filter(fn: (r) => r["node_name"] == "{node.node_name}")
+                        |> sort(columns: ["_time"], desc: true)
+                        |> limit(n: 1)
+                    '''
+                    
+                    influx_result = query_api.query(org=config.org, query=query)
+                    
+                    last_time = None
+                    for table in influx_result:
+                        for record in table.records:
+                            last_time = record.get_time()
+                            break
+
+                    is_online = False
+                    time_since_last_data = None
+                    
+                    if last_time:
+                        now = datetime.now(pytz.UTC)
+                        time_diff = now - last_time
+                        time_since_last_data = int(time_diff.total_seconds() / 60)
+                        
+                        is_online = time_diff < timedelta(minutes=10)
+                    
+                    old_status = node.status
+                    new_status = 1 if is_online else 0
+                    
+                    node.status = new_status
+                    node.updated_at = get_thailand_now()
+                    
+                    if old_status != new_status:
+                        logger.info(f"Node {node.node_name} status changed from {old_status} to {new_status}")
+                    
+                    result.append({
+                        "node_id": node.node_id,
+                        "node_name": node.node_name,
+                        "last_seen": format_timestamp(last_time) if last_time else None,
+                        "status": new_status,
+                        "status_text": "Online" if new_status == 1 else "Offline",
+                        "last_data_time": format_timestamp(last_time) if last_time else None,
+                        "minutes_since_last_data": time_since_last_data
+                    })
+                    
+                except Exception as node_error:
+                    logger.error(f"Error checking status for node {node.node_name}: {str(node_error)}")
+                    
+                    node.status = 0
+                    node.updated_at = get_thailand_now()
+                    
+                    result.append({
+                        "node_id": node.node_id,
+                        "node_name": node.node_name,
+                        "last_seen": None,
+                        "status": 0,
+                        "status_text": "Offline",
+                        "last_data_time": None,
+                        "error": "ไม่สามารถตรวจสอบสถานะได้",
+                        "minutes_since_last_data": None
+                    })
+        
+        db.commit()
+        
+        online_count = sum(1 for r in result if r["status"] == 1)
+        offline_count = len(result) - online_count
+        
+        return {
+            "status": 1,
+            "message": "อัปเดตสถานะ Node สำเร็จ",
+            "data": {
+                "nodes": result,
+                "summary": {
+                    "total_nodes": len(result),
+                    "online_nodes": online_count,
+                    "offline_nodes": offline_count
+                },
+                "checked_at": format_timestamp(get_thailand_now())
+            }
+        }
+
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Error in check_node_status: {str(e)}")
+        raise handle_error(e)
+
+async def auto_check_all_nodes_internal(db: Session):
+    """ฟังก์ชันหลักสำหรับตรวจสอบ nodes (ใช้ในทั้ง API และ background task)"""
+    try:
+        all_nodes = db.query(Nodes).all()
+        
+        if not all_nodes:
+            return {
+                "status": 1,
+                "message": "ไม่พบ Node ในระบบ",
+                "data": {
+                    "checked_nodes": 0,
+                    "updated_nodes": 0
+                }
+            }
+
+        updated_count = 0
+        result = []
+        
+        with get_influx_client() as (influx_client, config):
+            query_api = influx_client.query_api()
+            
+            for node in all_nodes:
+                try:
+                    query = f'''
+                    from(bucket: "{config.bucket}")
+                        |> range(start: -24h)
                         |> filter(fn: (r) => r["_measurement"] == "air_quality")
                         |> filter(fn: (r) => r["node_name"] == "{node.node_name}")
                         |> sort(columns: ["_time"], desc: true)
@@ -449,7 +554,7 @@ async def check_node_status(
                     if last_time:
                         now = datetime.now(pytz.UTC)
                         time_diff = now - last_time
-                        is_online = time_diff < timedelta(minutes=5)
+                        is_online = time_diff < timedelta(minutes=10)
                     
                     old_status = node.status
                     new_status = 1 if is_online else 0
@@ -457,93 +562,54 @@ async def check_node_status(
                     if old_status != new_status:
                         node.status = new_status
                         node.updated_at = get_thailand_now()
-                        logger.info(f"Node {node.node_name} status changed from {old_status} to {new_status}")
+                        updated_count += 1
+                        logger.info(f"Auto-updated node {node.node_name}: {old_status} -> {new_status}")
                     
                     result.append({
                         "node_id": node.node_id,
                         "node_name": node.node_name,
-                        "last_seen": format_timestamp(last_time) if last_time else None,
-                        "status": new_status,
-                        "status_text": "Online" if new_status == 1 else "Offline",
+                        "old_status": old_status,
+                        "new_status": new_status,
+                        "changed": old_status != new_status,
                         "last_data_time": format_timestamp(last_time) if last_time else None
                     })
                     
                 except Exception as node_error:
-                    logger.error(f"Error checking status for node {node.node_name}: {str(node_error)}")
-                    result.append({
-                        "node_id": node.node_id,
-                        "node_name": node.node_name,
-                        "last_seen": None,
-                        "status": node.status,
-                        "status_text": "Unknown",
-                        "last_data_time": None,
-                        "error": "ไม่สามารถตรวจสอบสถานะได้"
-                    })
+                    logger.error(f"Error auto-checking node {node.node_name}: {str(node_error)}")
+                    
+                    if node.status != 0:
+                        node.status = 0
+                        node.updated_at = get_thailand_now()
+                        updated_count += 1
+                        logger.info(f"Auto-updated node {node.node_name} to offline due to error")
         
         db.commit()
         
-        online_count = sum(1 for r in result if r["status"] == 1)
-        offline_count = len(result) - online_count
-        
         return {
             "status": 1,
-            "message": "อัปเดตสถานะ Node สำเร็จ",
+            "message": f"ตรวจสอบ Node ทั้งหมดเสร็จสิ้น",
             "data": {
-                "nodes": result,
-                "summary": {
-                    "total_nodes": len(result),
-                    "online_nodes": online_count,
-                    "offline_nodes": offline_count
-                }
+                "checked_nodes": len(all_nodes),
+                "updated_nodes": updated_count,
+                "results": result,
+                "checked_at": format_timestamp(get_thailand_now())
             }
         }
 
     except Exception as e:
         db.rollback()
-        logger.error(f"Error in check_node_status: {str(e)}")
+        logger.error(f"Error in auto_check_all_nodes_internal: {str(e)}")
         raise handle_error(e)
 
-@node_router.get("/status/summary", summary="สรุปสถานะ Node ทั้งหมด")
-async def get_node_status_summary(
-    db: Session = Depends(get_db),
-    current_user: Users = Depends(get_current_user)
-):
-    """ดึงสรุปสถานะ Node ทั้งหมดของ user"""
+@node_router.post("/status/auto-check", summary="อัปเดตสถานะ Node ทั้งหมดอัตโนมัติ")
+async def auto_check_all_nodes_status(db: Session = Depends(get_db)):
+    """API endpoint สำหรับตรวจสอบสถานะ Node ทั้งหมด"""
+    return await auto_check_all_nodes_internal(db)
+
+async def background_auto_check_nodes():
+    """ฟังก์ชันสำหรับ background task (ไม่ใช่ API endpoint)"""
+    db = next(get_db())
     try:
-        nodes = db.query(Nodes).filter(Nodes.user_id == current_user.user_id).all()
-        
-        if not nodes:
-            return {
-                "status": 1,
-                "message": "ไม่พบ Node ในระบบ",
-                "data": {
-                    "total_nodes": 0,
-                    "online_nodes": 0,
-                    "offline_nodes": 0,
-                    "nodes": []
-                }
-            }
-        
-        online_nodes = sum(1 for node in nodes if node.status == 1)
-        offline_nodes = len(nodes) - online_nodes
-        
-        return {
-            "status": 1,
-            "message": "ดึงสรุปสถานะ Node สำเร็จ",
-            "data": {
-                "total_nodes": len(nodes),
-                "online_nodes": online_nodes,
-                "offline_nodes": offline_nodes,
-                "nodes": [{
-                    "node_id": node.node_id,
-                    "node_name": node.node_name,
-                    "status": node.status,
-                    "status_text": node.status_text,
-                    "updated_at": format_timestamp(node.updated_at)
-                } for node in nodes]
-            }
-        }
-        
-    except Exception as e:
-        logger.error(f"Error in get_node_status_summary: {str(e)}")
-        raise handle_error(e)
+        return await auto_check_all_nodes_internal(db)
+    finally:
+        db.close()

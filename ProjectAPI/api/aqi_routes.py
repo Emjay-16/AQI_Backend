@@ -97,6 +97,32 @@ async def verify_node_access(
     
     return node
 
+def clean_sensor_value(value, field_name):
+    """ทำความสะอาดค่า sensor ตาม field type"""
+    limits = {
+        "PM1": {"min": 0, "max": 1000},
+        "PM2_5": {"min": 0, "max": 1000}, 
+        "PM4": {"min": 0, "max": 1000},
+        "PM10": {"min": 0, "max": 1000},
+        "CO2": {"min": 300, "max": 40000},
+        "temperature": {"min": -20, "max": 60},
+        "humidity": {"min": 0, "max": 100},
+        "AQI": {"min": 0, "max": 500}
+    }
+    
+    if value is None or not isinstance(value, (int, float)):
+        return 0.0
+    
+    if str(value).lower() in ['nan', 'inf', '-inf']:
+        return 0.0
+    
+    if field_name in limits:
+        field_limits = limits[field_name]
+        if value < field_limits["min"] or value > field_limits["max"]:
+            return 0.0
+    
+    return round(float(value), 2)
+
 async def process_aggregated_query(query: str, period: str, node_name: str):
     """ฟังก์ชันสำหรับประมวลผลข้อมูล query"""
     try:
@@ -105,9 +131,14 @@ async def process_aggregated_query(query: str, period: str, node_name: str):
         
         for table in result:
             for record in table.records:
+                field = record.values.get("_field", "")
+                value = record.values.get("_value", 0)
+
+                clean_value = clean_sensor_value(value, field)
+                
                 data_point = {
-                    "field": record.values.get("_field", ""),
-                    "value": round(float(record.values.get("_value", 0)), 2),
+                    "field": field,
+                    "value": clean_value,
                     "timestamp": record.values.get("_time", "").astimezone(pytz.timezone("Asia/Bangkok")).isoformat()
                 }
                 data.append(data_point)
@@ -176,16 +207,26 @@ async def submit_air_quality_data(
         node_name = node.node_name
 
         try:
+            cleaned_data = {
+                "PM1": clean_sensor_value(data.PM1, "PM1"),
+                "PM2_5": clean_sensor_value(data.PM2_5, "PM2_5"),
+                "PM4": clean_sensor_value(data.PM4, "PM4"),
+                "PM10": clean_sensor_value(data.PM10, "PM10"),
+                "CO2": clean_sensor_value(data.CO2, "CO2"),
+                "temperature": clean_sensor_value(data.temperature, "temperature"),
+                "humidity": clean_sensor_value(data.humidity, "humidity")
+            }
+
             point = (
                 Point("air_quality")
                 .tag("node_name", node_name)
-                .field("PM1", float(data.PM1))
-                .field("PM2_5", float(data.PM2_5))
-                .field("PM4", float(data.PM4))
-                .field("PM10", float(data.PM10))
-                .field("CO2", float(data.CO2))
-                .field("temperature", float(data.temperature))
-                .field("humidity", float(data.humidity))
+                .field("PM1", cleaned_data["PM1"])
+                .field("PM2_5", cleaned_data["PM2_5"])
+                .field("PM4", cleaned_data["PM4"])
+                .field("PM10", cleaned_data["PM10"])
+                .field("CO2", cleaned_data["CO2"])
+                .field("temperature", cleaned_data["temperature"])
+                .field("humidity", cleaned_data["humidity"])
             )
             write_api.write(bucket=INFLUXDB_BUCKET, record=point)
             
@@ -636,6 +677,342 @@ async def get_latest_air_quality(
                 "timezone": "Asia/Bangkok",
                 "fields_count": len([v for v in formatted_data.values() if isinstance(v, (int, float)) and v > 0])
             }
+        }
+        
+    except HTTPException as he:
+        raise he
+    except Exception as e:
+        raise handle_query_error(e)
+
+@aqi_router.get("/range/{node_name}", summary="Get air quality data by custom date range")
+async def get_air_quality_data_by_range(
+    node_name: str,
+    start_date: str,
+    end_date: str,
+    data_type: str = "all",
+    time_unit: str = "auto",
+    db: Session = Depends(get_db)
+):
+    try:
+        from datetime import datetime, timedelta
+        
+        try:
+            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "status": 0, 
+                    "message": "รูปแบบวันที่ไม่ถูกต้อง กรุณาใช้รูปแบบ YYYY-MM-DD", 
+                    "data": {},
+                    "error_code": "INVALID_DATE_FORMAT"
+                }
+            )
+        
+        if start_dt > end_dt:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "status": 0, 
+                    "message": "วันที่เริ่มต้นต้องไม่เกินวันที่สิ้นสุด กรุณาตรวจสอบวันที่อีกครั้ง", 
+                    "data": {},
+                    "error_code": "INVALID_DATE_RANGE"
+                }
+            )
+        
+        date_diff = (end_dt - start_dt).days + 1
+        
+        valid_time_units = ["auto", "hour", "day"]
+        if time_unit not in valid_time_units:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "status": 0, 
+                    "message": f"time_unit ไม่ถูกต้อง กรุณาเลือกจาก: {', '.join(valid_time_units)}", 
+                    "data": {
+                        "valid_time_units": valid_time_units,
+                        "received": time_unit,
+                        "usage": "auto=เลือกอัตโนมัติ, hour=แสดงรายชั่วโมง, day=แสดงรายวัน"
+                    },
+                    "error_code": "INVALID_TIME_UNIT"
+                }
+            )
+        
+        performance_warnings = []
+        if date_diff > 365:
+            performance_warnings.append("ช่วงเวลาที่เลือกมากกว่า 1 ปี อาจส่งผลต่อประสิทธิภาพ")
+        elif date_diff > 90:
+            performance_warnings.append("ช่วงเวลาที่เลือกมากกว่า 3 เดือน อาจใช้เวลาในการประมวลผลนานขึ้น")
+        
+        valid_data_types = ["all", "AQI", "PM1", "PM2_5", "PM4", "PM10", "CO2", "temperature", "humidity"]
+        
+        if data_type == "all":
+            selected_types = ["AQI", "PM1", "PM2_5", "PM4", "PM10", "CO2", "temperature", "humidity"]
+        else:
+            selected_types = [dt.strip() for dt in data_type.split(",")]
+            
+        invalid_types = [dt for dt in selected_types if dt not in valid_data_types]
+        if invalid_types:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "status": 0, 
+                    "message": f"ประเภทข้อมูลไม่ถูกต้อง: {', '.join(invalid_types)} กรุณาเลือกจาก: {', '.join(valid_data_types)}", 
+                    "data": {
+                        "valid_data_types": valid_data_types,
+                        "invalid_types": invalid_types,
+                        "received": data_type,
+                        "usage": "ใช้เครื่องหมายจุลภาคคั่นสำหรับหลายค่า เช่น PM2_5,CO2,temperature"
+                    },
+                    "error_code": "INVALID_DATA_TYPE"
+                }
+            )
+        
+        end_dt = end_dt + timedelta(days=1) - timedelta(seconds=1)
+        
+        if time_unit == "hour":
+            # บังคับใช้รายชั่วโมง
+            measurement = "AirQualitySummary"
+            aggregation = "1h"
+            time_format = "%H:%M"
+            datetime_format = "%Y-%m-%d %H:%M:%S"
+            unit_display = "รายชั่วโมง"
+        elif time_unit == "day":
+            # บังคับใช้รายวัน
+            measurement = "AirQualitySummary24h"
+            aggregation = "1d"
+            time_format = "%m-%d"
+            datetime_format = "%Y-%m-%d"
+            unit_display = "รายวัน"
+        else:
+            # auto - เลือกอัตโนมัติตามช่วงเวลา
+            if date_diff == 1:
+                measurement = "AirQualitySummary"
+                aggregation = "1h"
+                time_format = "%H:%M"
+                datetime_format = "%Y-%m-%d %H:%M:%S"
+                unit_display = "รายชั่วโมง (อัตโนมัติ)"
+            elif date_diff <= 7:
+                measurement = "AirQualitySummary"
+                aggregation = "4h"
+                time_format = "%m-%d %H:%M"
+                datetime_format = "%Y-%m-%d %H:%M:%S"
+                unit_display = "ทุก 4 ชั่วโมง (อัตโนมัติ)"
+            elif date_diff <= 30:
+                measurement = "AirQualitySummary24h"
+                aggregation = "1d"
+                time_format = "%m-%d"
+                datetime_format = "%Y-%m-%d"
+                unit_display = "รายวัน (อัตโนมัติ)"
+            elif date_diff <= 90:
+                measurement = "AirQualitySummary24h"
+                aggregation = "1d"
+                time_format = "%m-%d"
+                datetime_format = "%Y-%m-%d"
+                unit_display = "รายวัน (อัตโนมัติ)"
+            else:
+                measurement = "AirQualitySummary24h"
+                aggregation = "3d"
+                time_format = "%m-%d"
+                datetime_format = "%Y-%m-%d"
+                unit_display = "ทุก 3 วัน (อัตโนมัติ)"
+        
+        if time_unit == "hour" and date_diff > 7:
+            performance_warnings.append(f"การแสดงรายชั่วโมงสำหรับ {date_diff} วัน อาจมีข้อมูลจำนวนมาก")
+        
+        if data_type == "all":
+            if "Summary" in measurement:
+                fields_filter = '''r["_field"] == "AQI" or r["_field"] == "CO2" or r["_field"] == "PM1" or r["_field"] == "PM10" or r["_field"] == "PM2_5" or r["_field"] == "PM4" or r["_field"] == "humidity" or r["_field"] == "temperature"'''
+            else:
+                fields_filter = '''r["_field"] == "CO2" or r["_field"] == "PM1" or r["_field"] == "PM10" or r["_field"] == "PM2_5" or r["_field"] == "PM4" or r["_field"] == "humidity" or r["_field"] == "temperature"'''
+        else:
+            filter_conditions = [f'r["_field"] == "{field_type}"' for field_type in selected_types]
+            fields_filter = " or ".join(filter_conditions)
+        
+        if time_unit == "hour":
+            if date_diff <= 7:
+                data_limit = 2000
+            elif date_diff <= 30:
+                data_limit = 3000
+            else:
+                data_limit = 5000
+        elif time_unit == "day":
+            data_limit = min(date_diff * 10, 2000)
+        else:
+            if date_diff <= 30:
+                data_limit = 2000
+            elif date_diff <= 90:
+                data_limit = 3000
+            elif date_diff <= 365:
+                data_limit = 5000
+            else:
+                data_limit = 10000
+        
+        query = f'''
+            from(bucket: "{INFLUXDB_BUCKET}")
+              |> range(start: {start_dt.isoformat()}Z, stop: {end_dt.isoformat()}Z)
+              |> filter(fn: (r) => r["_measurement"] == "{measurement}")
+              |> filter(fn: (r) => r["node_name"] == "{node_name}")
+              |> filter(fn: (r) => {fields_filter})
+              |> aggregateWindow(every: {aggregation}, fn: mean, createEmpty: false)
+              |> sort(columns: ["_time"])
+              |> limit(n: {data_limit})
+        '''
+        
+        result = query_api.query(org=INFLUXDB_ORG, query=query)
+        
+        data_by_time = {}
+        for table in result:
+            for record in table.records:
+                timestamp = record.get_time()
+                field = record.get_field()
+                value = record.get_value()
+                
+                clean_value = clean_sensor_value(value, field)
+                
+                timestamp_str = timestamp.isoformat()
+                
+                if timestamp_str not in data_by_time:
+                    bangkok_time = timestamp.astimezone(pytz.timezone("Asia/Bangkok"))
+                    data_by_time[timestamp_str] = {
+                        "timestamp": bangkok_time.isoformat(),
+                        "time": bangkok_time.strftime(time_format),
+                        "datetime": bangkok_time.strftime(datetime_format),
+                        "data": {}
+                    }
+                
+                data_by_time[timestamp_str]["data"][field] = clean_value
+        
+        formatted_data = []
+        sorted_timestamps = sorted(data_by_time.keys())
+        
+        if data_type == "all":
+            default_values = {
+                "AQI": 0.0, "PM1": 0.0, "PM2_5": 0.0, "PM4": 0.0, 
+                "PM10": 0.0, "CO2": 0.0, "temperature": 0.0, "humidity": 0.0
+            }
+            
+            for timestamp_str in sorted_timestamps:
+                record = data_by_time[timestamp_str]
+                data_point = {
+                    "timestamp": record["timestamp"],
+                    "time": record["time"],
+                    "datetime": record["datetime"]
+                }
+                data_point.update({k: record["data"].get(k, v) for k, v in default_values.items()})
+                formatted_data.append(data_point)
+        else:
+            for timestamp_str in sorted_timestamps:
+                record = data_by_time[timestamp_str]
+                data_point = {
+                    "timestamp": record["timestamp"],
+                    "time": record["time"],
+                    "datetime": record["datetime"]
+                }
+                
+                for field_type in selected_types:
+                    data_point[field_type] = record["data"].get(field_type, 0.0)
+                
+                formatted_data.append(data_point)
+        
+        if not formatted_data:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "status": 0, 
+                    "message": f"ไม่พบข้อมูลสำหรับ {node_name} ในช่วงเวลา {start_date} ถึง {end_date}", 
+                    "data": {
+                        "node_name": node_name,
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "selected_types": selected_types,
+                        "time_unit": time_unit,
+                        "suggestion": "ลองเปลี่ยนช่วงเวลา หรือตรวจสอบว่ามีข้อมูลในช่วงนี้ โดยใช้ /months/{node_name} เพื่อดูเดือนที่มีข้อมูล"
+                    },
+                    "error_code": "NO_DATA_FOUND"
+                }
+            )
+        
+        stats = {}
+        if data_type != "all":
+            for field_type in selected_types:
+                values = [point.get(field_type, 0) for point in formatted_data if point.get(field_type, 0) > 0]
+                if values:
+                    stats[field_type] = {
+                        "min": round(min(values), 2),
+                        "max": round(max(values), 2),
+                        "avg": round(sum(values) / len(values), 2),
+                        "count": len(values)
+                    }
+                else:
+                    stats[field_type] = {"min": 0, "max": 0, "avg": 0, "count": 0}
+        
+        metadata = {
+            "node_name": node_name,
+            "start_date": start_date,
+            "end_date": end_date,
+            "date_range_days": date_diff,
+            "data_type": data_type,
+            "time_unit": time_unit,
+            "time_unit_display": unit_display,
+            "selected_fields": selected_types,
+            "measurement": measurement,
+            "aggregation": aggregation,
+            "total_points": len(formatted_data),
+            "timezone": "Asia/Bangkok",
+            "data_limit": data_limit,
+            "performance_info": {
+                "date_range_category": (
+                    "single_day" if date_diff == 1 else
+                    "week" if date_diff <= 7 else
+                    "month" if date_diff <= 30 else
+                    "quarter" if date_diff <= 90 else
+                    "year" if date_diff <= 365 else
+                    "multi_year"
+                ),
+                "aggregation_level": aggregation,
+                "optimization_applied": date_diff > 90,
+                "warnings": performance_warnings
+            },
+            "data_availability": {
+                "check_months_endpoint": f"/aqi/months/{node_name}",
+                "suggestion": "ใช้ /months/{node_name} เพื่อดูเดือนที่มีข้อมูล"
+            },
+            "usage_info": {
+                "multiple_selection": "ใช้เครื่องหมายจุลภาคคั่นสำหรับเลือกหลายค่า เช่น PM2_5,CO2,temperature",
+                "time_unit_options": {
+                    "auto": "เลือกอัตโนมัติตามช่วงเวลา (แนะนำ)",
+                    "hour": "แสดงรายชั่วโมง (เหมาะกับช่วงเวลาสั้น)",
+                    "day": "แสดงรายวัน (เหมาะกับช่วงเวลายาว)"
+                },
+                "examples": [
+                    "time_unit=auto (ค่าเริ่มต้น)",
+                    "time_unit=hour (บังคับรายชั่วโมง)",
+                    "time_unit=day (บังคับรายวัน)"
+                ],
+                "data_type_examples": [
+                    "PM2_5",
+                    "PM2_5,PM10",
+                    "PM2_5,CO2,temperature,humidity",
+                    "all"
+                ],
+                "date_range_support": "รองรับช่วงเวลาไม่จำกัด แต่ข้อมูลขนาดใหญ่อาจใช้เวลาประมวลผลนาน"
+            }
+        }
+        
+        if stats:
+            metadata["statistics"] = stats
+        
+        success_message = f"ดึงข้อมูลช่วงเวลา {start_date} ถึง {end_date} สำเร็จ ({date_diff} วัน) แบบ{unit_display} สำหรับ {len(selected_types)} ประเภทข้อมูล"
+        if performance_warnings:
+            success_message += f" | คำเตือน: {', '.join(performance_warnings)}"
+        
+        return {
+            "status": 1,
+            "message": success_message,
+            "data": formatted_data,
+            "metadata": metadata
         }
         
     except HTTPException as he:

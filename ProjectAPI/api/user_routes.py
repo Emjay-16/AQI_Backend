@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends, Response, Header, Request
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends, Response, Header, Request, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, String
 from pydantic import BaseModel
@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 from jose import JWTError, jwt
 import os
 import logging
+import asyncio
+import pytz
 
 # from models import *
 # from database import *
@@ -30,6 +32,8 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 ALGORITHM = os.getenv("JWT_ALGORITHM")
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
+
+THAI_TZ = pytz.timezone('Asia/Bangkok')
 
 class ForgotPasswordRequest(BaseModel):
     email: str
@@ -86,10 +90,18 @@ def not_found_error(message: str = "ไม่พบข้อมูลที่�
 def unauthorized_error(message: str = "ไม่มีสิทธิ์เข้าถึง"):
     return CustomHTTPException(status_code=403, message=message)
 
+def get_current_time_naive():
+    """ใช้สำหรับบันทึก database (naive datetime)"""
+    return datetime.now(THAI_TZ).replace(tzinfo=None)
+
+def get_current_time():
+    """ใช้ timezone ไทย"""
+    return datetime.now(THAI_TZ)
+
 def create_jwt_token(data: dict, expires_delta: timedelta = timedelta(minutes=15)):
     to_encode = data.copy()
-    expire = datetime.utcnow() + expires_delta
-    to_encode.update({"exp": expire, "sub": str(data["user_id"])})
+    expire = get_current_time() + expires_delta
+    to_encode.update({"exp": expire.timestamp(), "sub": str(data["user_id"])})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 async def get_current_user(
@@ -140,7 +152,7 @@ async def register(request: RegisterRequest, background_tasks: BackgroundTasks, 
 
         hashed_password = pwd_context.hash(request.password)
         verification_token = str(uuid.uuid4())
-        token_expiry = datetime.utcnow() + timedelta(minutes=30)
+        token_expiry = get_current_time_naive() + timedelta(minutes=30)
 
         new_user = Users(
             first_name=request.first_name,
@@ -154,9 +166,8 @@ async def register(request: RegisterRequest, background_tasks: BackgroundTasks, 
         )
 
         db.add(new_user)
-        db.commit()
-        db.refresh(new_user)
-
+        db.flush()
+        
         new_token = Token(
             user_id=new_user.user_id,
             verification_token=verification_token,
@@ -165,6 +176,7 @@ async def register(request: RegisterRequest, background_tasks: BackgroundTasks, 
 
         db.add(new_token)
         db.commit()
+        db.refresh(new_user)
 
         background_tasks.add_task(send_verification_email, request.email, verification_token)
 
@@ -240,11 +252,31 @@ async def login(request: LoginRequest, response: Response, db: Session = Depends
     
 @user_router.post("/logout")
 async def logout(response: Response):
-    response.delete_cookie("access_token", httponly=True, secure=True, samesite="lax")
-    response.delete_cookie("refresh_token", httponly=True, secure=True, samesite="lax")
+    response.set_cookie(
+        key="access_token",
+        value="",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=-1,
+        expires=0
+    )
+    response.set_cookie(
+        key="refresh_token",
+        value="",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=-1,
+        expires=0
+    )
+    
     return JSONResponse(
-        {"status": 1, "message": "ออกจากระบบสำเร็จ"},
-        headers=response.headers
+        {"status": 1, "message": "ออกจากระบบสำเร็จ กรุณารีเฟรชหน้าเว็บ"},
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache"
+        }
     )
 
 @user_router.post("/refresh")
@@ -298,7 +330,7 @@ async def forgot_password(
             raise CustomHTTPException(status_code=400, message="ไม่พบอีเมลนี้ในระบบ")
 
         token = str(uuid.uuid4())
-        token_expiry = datetime.utcnow() + timedelta(minutes=15)
+        token_expiry = get_current_time_naive() + timedelta(minutes=15)
 
         db.query(Token).filter(Token.user_id == user.user_id).delete()
         
@@ -329,7 +361,7 @@ async def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_d
     try:
         token_data = db.query(Token).filter(
             Token.verification_token == data.token,
-            Token.token_expiry > datetime.utcnow()
+            Token.token_expiry > get_current_time_naive()
         ).first()
 
         if not token_data:
@@ -357,36 +389,56 @@ async def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_d
         db.rollback()
         raise CustomHTTPException(status_code=500, message=f"เกิดข้อผิดพลาด: {str(e)}")
 
-@user_router.post("/verify-email")
-async def verify_email(token: str, db: Session = Depends(get_db)):
+@user_router.get("/verify-email")
+async def verify_email(token: str = Query(...), db: Session = Depends(get_db)):
     try:
-        token_data = db.query(Token).filter(
-            Token.verification_token == token,
-            Token.token_expiry > datetime.utcnow()
-        ).first()
-
+        print(f"DEBUG: Verifying token = {token}")
+        print(f"DEBUG: Current time = {get_current_time_naive()}")
+        
+        token_data = db.query(Token).filter(Token.verification_token == token).first()
+        
         if not token_data:
-            raise CustomHTTPException(status_code=400, message="ลิงก์หมดอายุหรือไม่ถูกต้อง")
+            print("DEBUG: Token not found in database")
+            raise CustomHTTPException(status_code=400, message="ลิงก์ไม่ถูกต้อง")
+
+        print(f"DEBUG: Token expiry = {token_data.token_expiry}")
+        print(f"DEBUG: Is expired = {token_data.token_expiry <= get_current_time_naive()}")
+
+        if token_data.token_expiry <= get_current_time_naive():
+            print("DEBUG: Token is expired")
+            raise CustomHTTPException(status_code=400, message="ลิงก์หมดอายุแล้ว กรุณาขอลิงก์ใหม่")
 
         user = db.query(Users).filter(Users.user_id == token_data.user_id).first()
 
         if not user:
+            print("DEBUG: User not found")
             raise CustomHTTPException(status_code=400, message="ไม่พบข้อมูลผู้ใช้")
 
+        if user.is_verified:
+            print("DEBUG: User already verified")
+            db.query(Token).filter(Token.user_id == user.user_id).delete(synchronize_session=False)
+            db.commit()
+            raise CustomHTTPException(status_code=400, message="บัญชีนี้ได้รับการยืนยันแล้ว")
+
+        print("DEBUG: Verifying user...")
         user.is_verified = True
-        
-        db.delete(token_data)
+        db.query(Token).filter(Token.user_id == user.user_id).delete(synchronize_session=False)
         db.commit()
+        print("DEBUG: User verified successfully")
 
         return {
             "status": 1,
             "message": "ยืนยันอีเมลสำเร็จ",
-            "data": {}
+            "data": {
+                "username": user.username,
+                "verified_at": get_current_time().isoformat()
+            }
         }
     except CustomHTTPException:
         raise
     except Exception as e:
         db.rollback()
+        print(f"DEBUG: Exception = {str(e)}")
         raise CustomHTTPException(status_code=500, message=f"เกิดข้อผิดพลาด: {str(e)}")
 
 @user_router.get("/users")
@@ -501,7 +553,7 @@ async def delete_user(
                     "deleted_username": username,
                     "deleted_tokens": deleted_tokens,
                     "updated_nodes": updated_nodes,
-                    "deleted_at": datetime.now().astimezone().isoformat()
+                    "deleted_at": get_current_time().isoformat()
                 }
             }
             
@@ -540,7 +592,7 @@ async def resend_verification_email(
         db.query(Token).filter(Token.user_id == user.user_id).delete()
 
         verification_token = str(uuid.uuid4())
-        token_expiry = datetime.utcnow() + timedelta(minutes=30)
+        token_expiry = get_current_time_naive() + timedelta(minutes=30)
 
         new_token = Token(
             user_id=user.user_id,
@@ -571,18 +623,17 @@ async def update_user(
     db: Session = Depends(get_db)
 ):
     try:
-        if current_user.role == ROLE_ADMIN and body.user_id is not None:
-            if body.user_id != current_user.user_id:
+        if body.user_id is not None:
+            if current_user.role != ROLE_ADMIN and body.user_id != current_user.user_id:
+                raise unauthorized_error("ไม่มีสิทธิ์แก้ไขข้อมูลของผู้อื่น")
+            
+            if current_user.role == ROLE_ADMIN:
                 target_user = db.query(Users).filter(Users.user_id == body.user_id).first()
                 if not target_user:
                     raise not_found_error("ไม่พบข้อมูลผู้ใช้")
             else:
                 target_user = current_user
         else:
-            if body.user_id is not None and current_user.role != ROLE_ADMIN:
-                raise unauthorized_error("ไม่มีสิทธิ์แก้ไขข้อมูลของผู้อื่น")
-            if body.user_id is not None and body.user_id != current_user.user_id:
-                raise unauthorized_error("ไม่มีสิทธิ์แก้ไขข้อมูลของผู้อื่น")
             target_user = current_user
         
         updated_fields = []
@@ -603,6 +654,12 @@ async def update_user(
             if current_user.role != ROLE_ADMIN:
                 raise unauthorized_error("ไม่มีสิทธิ์เปลี่ยนแปลง role")
             
+            if target_user.user_id == current_user.user_id and body.role != ROLE_ADMIN:
+                raise CustomHTTPException(
+                    status_code=400,
+                    message="ไม่สามารถเปลี่ยน role ตัวเองเป็น role อื่นได้"
+                )
+            
             if body.role not in [ROLE_NODE_OWNER, ROLE_ADMIN]:
                 raise CustomHTTPException(
                     status_code=400,
@@ -617,7 +674,7 @@ async def update_user(
         if not updated_fields:
             return {
                 "status": 0,
-                "message": "ไม่มีข้อมูลที่ต้องอัปเดท",
+                "message": "ไม่มีข้อมูลที่ต้องอัปเดต",
                 "data": {
                     "user_id": str(target_user.user_id),
                     "username": target_user.username,
@@ -636,7 +693,7 @@ async def update_user(
 
         return {
             "status": 1,
-            "message": f"อัปเดทข้อมูลสำเร็จ: {', '.join(updated_fields)}",
+            "message": f"อัปเดตข้อมูลสำเร็จ: {', '.join(updated_fields)}",
             "data": {
                 "user_id": str(target_user.user_id),
                 "username": target_user.username,
@@ -710,7 +767,7 @@ async def update_profile(
         if not updated_fields:
             return {
                 "status": 0,
-                "message": "ไม่มีข้อมูลที่ต้องอัปเดท",
+                "message": "ไม่มีข้อมูลที่ต้องอัปเดต",
                 "data": {
                     "user_id": str(current_user.user_id),
                     "username": current_user.username,
@@ -729,7 +786,7 @@ async def update_profile(
 
         return {
             "status": 1,
-            "message": f"อัปเดทข้อมูลสำเร็จ: {', '.join(updated_fields)}",
+            "message": f"อัปเดตข้อมูลสำเร็จ: {', '.join(updated_fields)}",
             "data": {
                 "user_id": str(current_user.user_id),
                 "username": current_user.username,
@@ -783,3 +840,42 @@ async def change_password(
     except Exception as e:
         db.rollback()
         raise CustomHTTPException(status_code=500, message=f"เกิดข้อผิดพลาด: {str(e)}")
+
+async def cleanup_unverified_users():
+    """ลบ users ที่ไม่ยืนยันอีเมลเกิน 45 นาที"""
+    db = next(get_db())
+    try:
+        cutoff_time = get_current_time_naive() - timedelta(minutes=45)  # เปลี่ยน
+
+        expired_users = db.query(Users).join(Token).filter(
+            Users.is_verified == False,
+            Token.token_expiry < cutoff_time
+        ).all()
+        
+        deleted_count = 0
+        for user in expired_users:
+            db.query(Token).filter(Token.user_id == user.user_id).delete()
+            db.delete(user)
+            deleted_count += 1
+            logger.info(f"Deleted unverified user: {user.username}")
+        
+        db.commit()
+        return deleted_count
+        
+    except Exception as e:
+        logger.error(f"Cleanup error: {str(e)}")
+        db.rollback()
+        return 0
+    finally:
+        db.close()
+
+async def background_user_cleanup():
+    """Background task ทุก 1 ชั่วโมง"""
+    while True:
+        try:
+            deleted = await cleanup_unverified_users()
+            if deleted > 0:
+                logger.info(f"Cleanup: {deleted} users deleted")
+        except Exception as e:
+            logger.error(f"Background cleanup error: {e}")
+        await asyncio.sleep(3600)
