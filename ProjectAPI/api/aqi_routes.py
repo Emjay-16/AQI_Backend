@@ -8,7 +8,7 @@ import os
 from dotenv import load_dotenv
 from typing import Optional
 import logging
-from datetime import datetime
+from datetime import timezone, timedelta
 
 # from models import *
 # from database import *
@@ -417,7 +417,7 @@ async def get_hourly_summary(
         from datetime import datetime, timedelta
         date_obj = datetime.strptime(date, "%Y-%m-%d")
         start_date = date_obj
-        end_date = date_obj + timedelta(days=1) - timedelta(seconds=1)
+        end_date = date_obj.replace(hour=23, minute=59, second=59)
 
         query = f'''
             from(bucket: "{INFLUXDB_BUCKET}")
@@ -721,6 +721,21 @@ async def get_air_quality_data_by_range(
                 }
             )
         
+        if start_dt == end_dt:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "status": 0, 
+                    "message": "วันที่เริ่มต้นและวันที่สิ้นสุดต้องไม่เป็นวันเดียวกัน กรุณาเลือกช่วงเวลาอย่างน้อย 2 วัน", 
+                    "data": {
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "suggestion": "ลองเปลี่ยนเป็นช่วงวันที่ต่างกัน เช่น 2025-09-30 ถึง 2025-10-01"
+                    },
+                    "error_code": "SAME_DATE_RANGE"
+                }
+            )
+        
         date_diff = (end_dt - start_dt).days + 1
         
         valid_time_units = ["auto", "hour", "day"]
@@ -769,24 +784,38 @@ async def get_air_quality_data_by_range(
                 }
             )
         
-        end_dt = end_dt + timedelta(days=1) - timedelta(seconds=1)
-        
-        if time_unit == "hour":
-            # บังคับใช้รายชั่วโมง
-            measurement = "AirQualitySummary"
-            aggregation = "1h"
-            time_format = "%H:%M"
-            datetime_format = "%Y-%m-%d %H:%M:%S"
-            unit_display = "รายชั่วโมง"
-        elif time_unit == "day":
-            # บังคับใช้รายวัน
+        if time_unit == "day":
+            extended_start = start_dt.replace(hour=0, minute=0, second=0) - timedelta(days=1)
+            extended_end = end_dt.replace(hour=23, minute=59, second=59) + timedelta(days=1)
+            
+            start_dt_utc = pytz.UTC.localize(extended_start)
+            end_dt_utc = pytz.UTC.localize(extended_end)
+            
             measurement = "AirQualitySummary24h"
             aggregation = "1d"
             time_format = "%m-%d"
             datetime_format = "%Y-%m-%d"
             unit_display = "รายวัน"
         else:
-            # auto - เลือกอัตโนมัติตามช่วงเวลา
+            bangkok_tz = timezone(timedelta(hours=7))
+            start_dt_bangkok = start_dt.replace(hour=0, minute=0, second=0, tzinfo=bangkok_tz)
+            end_dt_bangkok = end_dt.replace(hour=23, minute=59, second=59, tzinfo=bangkok_tz)
+            start_dt_utc = start_dt_bangkok.astimezone(pytz.UTC)
+            end_dt_utc = end_dt_bangkok.astimezone(pytz.UTC)
+
+        if time_unit == "hour":
+            measurement = "AirQualitySummary"
+            aggregation = "1h"
+            time_format = "%H:%M"
+            datetime_format = "%Y-%m-%d %H:%M:%S"
+            unit_display = "รายชั่วโมง"
+        elif time_unit == "day":
+            measurement = "AirQualitySummary24h"
+            aggregation = "1d"
+            time_format = "%m-%d"
+            datetime_format = "%Y-%m-%d"
+            unit_display = "รายวัน"
+        else:
             if date_diff == 1:
                 measurement = "AirQualitySummary"
                 aggregation = "1h"
@@ -851,7 +880,7 @@ async def get_air_quality_data_by_range(
         
         query = f'''
             from(bucket: "{INFLUXDB_BUCKET}")
-              |> range(start: {start_dt.isoformat()}Z, stop: {end_dt.isoformat()}Z)
+              |> range(start: {start_dt_utc.isoformat()}, stop: {end_dt_utc.isoformat()})
               |> filter(fn: (r) => r["_measurement"] == "{measurement}")
               |> filter(fn: (r) => r["node_name"] == "{node_name}")
               |> filter(fn: (r) => {fields_filter})
@@ -870,6 +899,12 @@ async def get_air_quality_data_by_range(
                 value = record.get_value()
                 
                 clean_value = clean_sensor_value(value, field)
+                
+                if time_unit == "day":
+                    bangkok_time = timestamp.astimezone(pytz.timezone("Asia/Bangkok"))
+                    date_check = bangkok_time.date()
+                    if date_check < start_dt.date() or date_check > end_dt.date():
+                        continue
                 
                 timestamp_str = timestamp.isoformat()
                 
