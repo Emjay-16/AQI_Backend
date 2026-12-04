@@ -1,41 +1,32 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from dotenv import load_dotenv
-import logging
 import asyncio
+import logging
+import os
 from contextlib import asynccontextmanager
 
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-# from models import *
-# from database import *
-# from aqi_routes import *
-# from user_routes import *
-# from node_routes import *
+from api.aqi_routes import aqi_router
+from api.database import SessionLocal, engine
+from api.email_service import email_scheduler
+from api.node_routes import auto_check_all_nodes_status, node_router
+from api.notification_routes import notification_router
+from api.user_routes import background_user_cleanup, user_router
 
-from api.models import *
-from api.database import *
-from api.aqi_routes import *
-from api.user_routes import *
-from api.node_routes import *
-from api.notification_routes import *
-from api.email_service import *
-
-load_dotenv()
 logger = logging.getLogger(__name__)
+
 
 async def node_status_checker():
     while True:
         try:
-            db = next(get_db())
-            try:
+            with SessionLocal() as db:
                 result = await auto_check_all_nodes_status(db)
                 updated = result.get('data', {}).get('updated_nodes', 0)
                 logger.info(f"Node check: {updated} nodes updated")
-            finally:
-                db.close()
-        except Exception as e:
-            logger.error(f"Node check error: {e}")
+        except Exception:
+            logger.exception("Node status check failed")
         await asyncio.sleep(300)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -62,8 +53,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Air Quality API",
-    description="",
-    root_path="/eng.rmuti",
+    description="API for air quality data, monitoring nodes, and email alerts.",
+    root_path=os.getenv("ROOT_PATH", "/eng.rmuti"),
     lifespan=lifespan
 )
 
@@ -92,10 +83,6 @@ async def root():
         "message": "Air Quality Monitoring API",
         "version": "1.0.0",
         "status": "running",
-        "email_scheduler": "Daily notifications at 7:00 AM (Thai time)",
+        "email_scheduler": "AQI alerts checked every 5 minutes",
         "node_status_checker": "Auto-check every 5 minutes"
     }
-
-# if __name__ == "__main__":
-#     import uvicorn
-#     uvicorn.run(app, host="0.0.0.0", port=8000)

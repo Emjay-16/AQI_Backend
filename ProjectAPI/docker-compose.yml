@@ -3,6 +3,8 @@ services:
     build: .
     container_name: fastapiAQI
     restart: unless-stopped
+    env_file:
+      - ./api/.env
     environment:  
       TZ: Asia/Bangkok
     ports:
